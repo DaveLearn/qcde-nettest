@@ -45,6 +45,89 @@
     "-warp",
     "01"
    ]
+  },
+  "qcde": {
+   "label": "QCDE 3.1 beta 3",
+   "files": [
+    {
+     "url": "q-zandronum.pk3",
+     "path": "/q-zandronum.pk3",
+     "size": 852158,
+     "mtime": 1797167962
+    },
+    {
+     "url": "skulltag_actors.pk3",
+     "path": "/skulltag_actors.pk3",
+     "size": 57326,
+     "mtime": 1797167962
+    },
+    {
+     "url": "brightmaps.pk3",
+     "path": "/brightmaps.pk3",
+     "size": 245157,
+     "mtime": 1797167962
+    },
+    {
+     "url": "data-freedoom2.wad",
+     "path": "/data/freedoom2.wad",
+     "size": 28787748,
+     "mtime": 0
+    },
+    {
+     "url": "data-QCDEv3.1_beta_3.pk3",
+     "path": "/data/QCDEv3.1_beta_3.pk3",
+     "size": 408231069,
+     "mtime": 0,
+     "user": true,
+     "name": "QCDEv3.1_beta_3.pk3"
+    },
+    {
+     "url": "data-QCDEmaps3.1_beta_3.pk3",
+     "path": "/data/QCDEmaps3.1_beta_3.pk3",
+     "size": 164652815,
+     "mtime": 0,
+     "user": true,
+     "name": "QCDEmaps3.1_beta_3.pk3"
+    },
+    {
+     "url": "data-QCDEmus3.0.pk3",
+     "path": "/data/QCDEmus3.0.pk3",
+     "size": 197821518,
+     "mtime": 0,
+     "user": true,
+     "name": "QCDEmus3.0.pk3"
+    }
+   ],
+   "args": [
+    "-iwad",
+    "/data/freedoom2.wad",
+    "-width",
+    "1280",
+    "-height",
+    "720",
+    "+fullscreen",
+    "0",
+    "+vid_renderer",
+    "1",
+    "+snd_backend",
+    "openal",
+    "-file",
+    "/data/QCDEv3.1_beta_3.pk3",
+    "/data/QCDEmaps3.1_beta_3.pk3",
+    "/data/QCDEmus3.0.pk3"
+   ],
+   "userFiles": {
+    "downloads": [
+     {
+      "url": "https://qzandronum.com/builds/download/qcde/Linux%20amd64/",
+      "label": "qzandronum.com (1.1 GB .tar.gz)"
+     },
+     {
+      "url": "https://www.moddb.com/mods/quake-champions-doom-edition/downloads/qcde-v31-beta-mod-files-only",
+      "label": "ModDB (975 MB .zip)"
+     }
+    ]
+   }
   }
  }
 }

@@ -14,6 +14,17 @@
   #loader { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; background: #000; z-index: 3; }
   #loader.hidden { display: none; }
   #loader h1 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: .02em; }
+  #userfiles { max-width: 560px; margin: 16px auto 0; padding: 12px 16px; border: 1px solid #444; border-radius: 8px; text-align: left; font-size: 14px; color: #ccc; }
+  #userfiles[hidden] { display: none; }
+  #userfiles.drag { border-color: #6af; background: #6af1; }
+  #userfiles ol { margin: 8px 0; padding-left: 20px; } #userfiles li { margin: 4px 0; }
+  #userfiles a { color: #8bf; }
+  #userfiles .pick { color: #8bf; text-decoration: underline; cursor: pointer; }
+  #userfiles .pick input { display: none; }
+  #userfiles ul { list-style: none; padding: 0; margin: 8px 0 0; font: 13px ui-monospace, monospace; }
+  #userfiles .ready { color: #6c6; } #userfiles .missing { color: #db5; }
+  #userfiles .msg { margin-top: 8px; color: #aaa; min-height: 1.2em; }
+  #profiles[hidden] { display: none; }
   #hostopt { display: block; margin-top: 14px; color: #aaa; font-size: 14px; }
   #hostopt[hidden] { display: none; }
   #profiles { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; }
@@ -38,6 +49,7 @@
 <div id="loader">
   <h1>Q-Zandronum in the browser</h1>
   <div id="profiles"></div>
+  <div id="userfiles" hidden></div>
   <label id="hostopt"><input type="checkbox" id="hostgame"> Host a multiplayer game (you get a link to invite others)</label>
   <progress id="progress" max="1" value="0" hidden></progress>
   <div id="status"></div>
@@ -159,16 +171,270 @@ async function openDataStore(clear) {
           const w = await (await dir.getFileHandle(key, { create: true })).createWritable();
           await w.write(data);
           await w.close();
-          for await (const entry of dir.keys()) {
-            if (entry !== key && entry.startsWith(url + '.')) await dir.removeEntry(entry);
-          }
+          await this.prune(key, url);
         } catch (e) { console.warn('Could not cache ' + url + ':', e); }
+      },
+      // A stream to write a file into the cache (for player-supplied files).
+      async writable(key) {
+        return (await dir.getFileHandle(key, { create: true })).createWritable();
+      },
+      async has(key) {
+        try { await dir.getFileHandle(key); return true; } catch (e) { return false; }
+      },
+      // Drop older cached versions of the same file.
+      async prune(key, url) {
+        for await (const entry of dir.keys()) {
+          if (entry !== key && entry.startsWith(url + '.')) await dir.removeEntry(entry);
+        }
       },
     };
   } catch (e) {
     console.warn('OPFS unavailable, not caching game data:', e);
     return null;
   }
+}
+
+// --- Player-supplied game files ----------------------------------------
+// Some profiles (QCDE) use files we don't host. The player downloads them
+// from the official site and drops in either the .pk3 files or the whole
+// .tar.gz; the page unpacks what it needs into the cache above.
+const cacheKey = (f) => `${f.url}.${f.size}.${f.mtime || 0}`;
+
+// Reads exact byte counts from a stream of Uint8Array chunks.
+class ByteReader {
+  constructor(stream) { this.reader = stream.getReader(); this.buf = new Uint8Array(0); }
+  async fill(n) {
+    while (this.buf.length < n) {
+      const { done, value } = await this.reader.read();
+      if (done) return false;
+      const b = new Uint8Array(this.buf.length + value.length);
+      b.set(this.buf); b.set(value, this.buf.length);
+      this.buf = b;
+    }
+    return true;
+  }
+  async read(n) {
+    if (!(await this.fill(n))) return null;
+    const out = this.buf.slice(0, n);
+    this.buf = this.buf.subarray(n);
+    return out;
+  }
+  // Passes the next n bytes to sink.write (or skips them if sink is null).
+  async pipe(n, sink) {
+    while (n > 0) {
+      if (!this.buf.length) {
+        const { done, value } = await this.reader.read();
+        if (done) throw new Error('archive ends early');
+        this.buf = value;
+      }
+      const take = Math.min(n, this.buf.length);
+      if (sink) await sink.write(this.buf.slice(0, take));
+      this.buf = this.buf.subarray(take);
+      n -= take;
+    }
+  }
+  cancel() { this.reader.cancel().catch(() => {}); }
+}
+
+// Calls onEntry(path, size) for each file in a tar stream; it returns a
+// sink {write(chunk), close()} for the file's bytes, null to skip it, or
+// 'stop' to end early.
+async function readTar(stream, onEntry) {
+  const r = new ByteReader(stream);
+  const text = (b, o, n) => { const s = new TextDecoder().decode(b.subarray(o, o + n)); const z = s.indexOf('\0'); return z < 0 ? s : s.slice(0, z); };
+  let longName = null;
+  for (;;) {
+    const h = await r.read(512);
+    if (!h || h.every((x) => x === 0)) break;
+    const size = parseInt(text(h, 124, 12).trim() || '0', 8);
+    const type = String.fromCharCode(h[156] || 48);
+    let name = text(h, 0, 100);
+    if (text(h, 257, 5) === 'ustar' && text(h, 345, 155)) name = text(h, 345, 155) + '/' + name;
+    const padded = Math.ceil(size / 512) * 512;
+    if (type === 'L' || type === 'x') {           // GNU long name / pax header
+      const body = new TextDecoder().decode(await r.read(padded)).slice(0, size);
+      if (type === 'L') longName = body.replace(/\0.*$/s, '');
+      else { const m = /\d+ path=([^\n]*)\n/.exec(body); if (m) longName = m[1]; }
+      continue;
+    }
+    if (longName) { name = longName; longName = null; }
+    const sink = (type === '0' || type === '\0') ? await onEntry(name, size) : null;
+    if (sink === 'stop') { r.cancel(); return; }
+    await r.pipe(size, sink);
+    if (sink) await sink.close();
+    await r.pipe(padded - size, null);
+  }
+}
+
+// Lists a zip's files from its central directory: [{name, method, csize,
+// size, offset}]. Reads only the end of the File, not the whole archive.
+async function zipEntries(file) {
+  const tailLen = Math.min(file.size, 65536 + 22);
+  const tail = new DataView(await file.slice(file.size - tailLen).arrayBuffer());
+  let eocd = -1;
+  for (let i = tailLen - 22; i >= 0; i--) if (tail.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  if (eocd < 0) throw new Error('not a zip file');
+  let count = tail.getUint16(eocd + 10, true);
+  let cdSize = tail.getUint32(eocd + 12, true), cdOffset = tail.getUint32(eocd + 16, true);
+  if (cdOffset === 0xffffffff && eocd >= 20 && tail.getUint32(eocd - 20, true) === 0x07064b50) {   // zip64
+    const z = new DataView(await file.slice(Number(tail.getBigUint64(eocd - 12, true)), file.size).arrayBuffer());
+    count = Number(z.getBigUint64(32, true)); cdSize = Number(z.getBigUint64(40, true)); cdOffset = Number(z.getBigUint64(48, true));
+  }
+  const cd = new DataView(await file.slice(cdOffset, cdOffset + cdSize).arrayBuffer());
+  const out = [];
+  for (let p = 0, n = 0; n < count && cd.getUint32(p, true) === 0x02014b50; n++) {
+    const nameLen = cd.getUint16(p + 28, true), extraLen = cd.getUint16(p + 30, true), commentLen = cd.getUint16(p + 32, true);
+    const e = { method: cd.getUint16(p + 10, true), csize: cd.getUint32(p + 20, true), size: cd.getUint32(p + 24, true), offset: cd.getUint32(p + 42, true),
+                name: new TextDecoder().decode(new Uint8Array(cd.buffer, p + 46, nameLen)) };
+    for (let x = p + 46 + nameLen; x + 4 <= p + 46 + nameLen + extraLen;) {   // zip64 extra field
+      const id = cd.getUint16(x, true), len = cd.getUint16(x + 2, true);
+      if (id === 1) {
+        let q = x + 4;
+        if (e.size === 0xffffffff) { e.size = Number(cd.getBigUint64(q, true)); q += 8; }
+        if (e.csize === 0xffffffff) { e.csize = Number(cd.getBigUint64(q, true)); q += 8; }
+        if (e.offset === 0xffffffff) e.offset = Number(cd.getBigUint64(q, true));
+      }
+      x += 4 + len;
+    }
+    out.push(e);
+    p += 46 + nameLen + extraLen + commentLen;
+  }
+  return out;
+}
+
+// A stream of one zip entry's uncompressed bytes (stored or deflated).
+async function zipEntryStream(file, e) {
+  const h = new DataView(await file.slice(e.offset, e.offset + 30).arrayBuffer());
+  if (h.getUint32(0, true) !== 0x04034b50) throw new Error(`bad zip entry ${e.name}`);
+  const start = e.offset + 30 + h.getUint16(26, true) + h.getUint16(28, true);
+  const raw = file.slice(start, start + e.csize).stream();
+  if (e.method === 0) return raw;
+  if (e.method === 8) return raw.pipeThrough(new DecompressionStream('deflate-raw'));
+  throw new Error(`${e.name} uses an unsupported zip compression method (${e.method})`);
+}
+
+// Imports dropped/chosen files for a profile. report(text) shows progress.
+async function importUserFiles(files, profile, store, report) {
+  if (!store) throw new Error('This browser has no storage for game files (OPFS).');
+  const wanted = new Map(profile.files.filter((f) => f.user).map((f) => [f.name.toLowerCase(), f]));
+  const done = new Set();
+  const save = async (f, stream) => {
+    const w = await store.writable(cacheKey(f));
+    await stream.pipeTo(w);
+    await store.prune(cacheKey(f), f.url);
+    done.add(f.name);
+  };
+  for (const file of files) {
+    const lower = file.name.toLowerCase();
+    const f = wanted.get(lower);
+    if (f) {
+      if (file.size !== f.size) { report(`${file.name} is a different version (${file.size} bytes, expected ${f.size}).`); continue; }
+      report(`Saving ${file.name}…`);
+      await save(f, file.stream());
+    } else if (lower.endsWith('.zip')) {
+      let entries;
+      try { entries = await zipEntries(file); } catch (e) { report(`Could not read ${file.name}: ${e.message}`); continue; }
+      const pk3s = entries.filter((e) => /\.pk3$/i.test(e.name));
+      let found = 0;
+      for (const e of pk3s) {
+        const base = e.name.split('/').pop();
+        const f = wanted.get(base.toLowerCase());
+        if (!f || done.has(f.name) || e.size !== f.size) continue;
+        found++;
+        report(`Unpacking ${base} from ${file.name}…`);
+        await save(f, await zipEntryStream(file, e));
+      }
+      if (!found && pk3s.length) report(`${file.name} has no matching files. Found: ${pk3s.map((e) => e.name.split('/').pop()).join(', ')}.`);
+    } else if (/\.(tar\.gz|tgz|tar)$/.test(lower)) {
+      let read = 0;
+      const counted = file.stream().pipeThrough(new TransformStream({
+        transform(chunk, c) {
+          read += chunk.length;
+          report(`Unpacking ${file.name}… ${Math.floor(100 * read / file.size)}%`);
+          c.enqueue(chunk);
+        },
+      }));
+      const tar = lower.endsWith('.tar') ? counted : counted.pipeThrough(new DecompressionStream('gzip'));
+      const seen = [];
+      await readTar(tar, async (path, size) => {
+        if (done.size === wanted.size) return 'stop';   // got everything: skip the rest
+        const base = path.split('/').pop();
+        if (/\.pk3$/i.test(base)) seen.push(base);
+        const f = wanted.get(base.toLowerCase());
+        if (!f || done.has(f.name) || size !== f.size) return null;
+        const w = await store.writable(cacheKey(f));
+        return {
+          write: (chunk) => w.write(chunk),
+          close: async () => { await w.close(); await store.prune(cacheKey(f), f.url); done.add(f.name); },
+        };
+      }).catch((e) => { throw new Error(`Could not unpack ${file.name}: ${e.message}`); });
+      if (![...wanted.values()].some((f) => done.has(f.name)) && seen.length)
+        report(`${file.name} has no matching files. Found: ${seen.join(', ')}.`);
+    } else {
+      report(`Skipped ${file.name}: expected the QCDE .tar.gz or .zip, or its .pk3 files.`);
+    }
+  }
+  return done;
+}
+
+// Which player-supplied files are available: cached, or served by this
+// site (the local dev server serves QCDE; a public build doesn't).
+async function userFileStates(profile, store) {
+  const out = [];
+  for (const f of profile.files.filter((x) => x.user)) {
+    let state = store && (await store.has(cacheKey(f))) ? 'ready' : 'missing';
+    if (state === 'missing') {
+      try {
+        const r = await fetch(f.url, { method: 'HEAD' });
+        if (r.ok && Number(r.headers.get('content-length')) === f.size) state = 'server';
+      } catch (e) { /* not served */ }
+    }
+    out.push({ f, state });
+  }
+  return out;
+}
+
+// Resolves once every file the profile needs is available, showing the
+// download-and-drop panel until then.
+async function ensureUserFiles(profile, store) {
+  if (!profile.userFiles) return;
+  let states = await userFileStates(profile, store);
+  if (states.every((x) => x.state !== 'missing')) return;
+  const panel = $('userfiles');
+  const info = profile.userFiles;
+  panel.innerHTML = `<b>${profile.label}</b> needs its game files, which aren't hosted here.
+    <ol><li>Download it: ${info.downloads.map((d) => `<a href="${d.url}" target="_blank" rel="noopener">${d.label}</a>`).join(' or ')}.</li>
+    <li>Then drop the downloaded file (or its .pk3 files) here, or
+      <label class="pick">choose files<input type="file" multiple accept=".gz,.tgz,.tar,.zip,.pk3"></label>.
+      They're kept in this browser, so you only do this once.</li></ol>
+    <ul></ul><div class="msg"></div>`;
+  panel.hidden = false;
+  const list = panel.querySelector('ul'), msg = panel.querySelector('.msg');
+  const render = () => {
+    list.innerHTML = states.map(({ f, state }) =>
+      `<li class="${state === 'missing' ? 'missing' : 'ready'}">${state === 'missing' ? '✗' : '✓'} ${f.name}</li>`).join('');
+  };
+  render();
+  return new Promise((resolve) => {
+    let busy = false;
+    const take = async (files) => {
+      if (busy || !files.length) return;
+      busy = true;
+      try {
+        await importUserFiles([...files], profile, store, (t) => (msg.textContent = t));
+        states = await userFileStates(profile, store);
+        render();
+        if (states.every((x) => x.state !== 'missing')) { msg.textContent = 'All set.'; panel.hidden = true; resolve(); }
+        else if (!/different version|no matching|Skipped/.test(msg.textContent)) msg.textContent = 'Still missing the files marked ✗.';
+      } catch (e) {
+        msg.textContent = 'Error: ' + e.message;
+      } finally { busy = false; }
+    };
+    panel.querySelector('input').onchange = (e) => take(e.target.files);
+    panel.ondragover = (e) => { e.preventDefault(); panel.classList.add('drag'); };
+    panel.ondragleave = () => panel.classList.remove('drag');
+    panel.ondrop = (e) => { e.preventDefault(); panel.classList.remove('drag'); take(e.dataTransfer.files); };
+  });
 }
 
 function loadScript(src) {
@@ -326,6 +592,7 @@ async function start(profileName, manifest) {
   const profile = manifest.profiles[profileName];
   $('profiles').hidden = true;
   $('hostopt').hidden = true;
+  $('userfiles').hidden = true;
   const progressEl = $('progress'), statusEl = $('status');
   progressEl.hidden = false;
 
@@ -364,6 +631,7 @@ async function start(profileName, manifest) {
       loaded += data.length;
     } else {
       statusEl.textContent = `Downloading ${name}…`;
+      if (f.user && !(await fetch(f.url, { method: 'HEAD' })).ok) throw new Error(`${name} is missing: add your QCDE files first.`);
       data = await fetchWithProgress(f.url, (n) => { loaded += n; progressEl.value = totalBytes ? loaded / totalBytes : 0; });
       if (store) await store.write(key, f.url, data);
     }
@@ -423,15 +691,24 @@ async function start(profileName, manifest) {
   try {
     const manifest = await (await fetch('manifest.json', { cache: 'no-cache' })).json();
     const box = $('profiles');
+    const store = params.has('nocache') ? null : await openDataStore(false);
+    const fail = (e) => { $('error').textContent = 'Error: ' + e.message; console.error(e); };
+    // Profiles needing player-supplied files ask for them first.
+    const launch = async (name) => {
+      $('profiles').hidden = true;
+      $('hostopt').hidden = true;
+      await ensureUserFiles(manifest.profiles[name], store);
+      await start(name, manifest);
+    };
     for (const [name, p] of Object.entries(manifest.profiles)) {
-      const mb = Math.round(p.files.reduce((n, f) => n + (f.size || 0), 0) / 1048576);
+      const mb = Math.round(p.files.filter((f) => !f.user).reduce((n, f) => n + (f.size || 0), 0) / 1048576);
       const b = document.createElement('button');
-      b.textContent = `${p.label} (${mb} MB)`;
-      b.onclick = () => (($('hostgame').checked && params.set('host', '')), start(name, manifest)).catch((e) => { $('error').textContent = 'Error: ' + e.message; console.error(e); });
+      b.textContent = p.userFiles ? `${p.label} (your own copy)` : `${p.label} (${mb} MB)`;
+      b.onclick = () => { if ($('hostgame').checked) params.set('host', ''); launch(name).catch(fail); };
       box.appendChild(b);
     }
     const auto = params.get('profile');
-    if (auto && manifest.profiles[auto]) start(auto, manifest).catch((e) => { $('error').textContent = 'Error: ' + e.message; console.error(e); });
+    if (auto && manifest.profiles[auto]) launch(auto).catch(fail);
   } catch (e) {
     $('error').textContent = 'Could not load manifest.json: ' + e.message;
   }
