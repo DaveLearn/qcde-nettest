@@ -1,0 +1,50 @@
+{
+ "build": "6c7d2ab3fcc7",
+ "profiles": {
+  "freedoom": {
+   "label": "Freedoom",
+   "files": [
+    {
+     "url": "q-zandronum.pk3",
+     "path": "/q-zandronum.pk3",
+     "size": 852158,
+     "mtime": 1797167962
+    },
+    {
+     "url": "skulltag_actors.pk3",
+     "path": "/skulltag_actors.pk3",
+     "size": 57326,
+     "mtime": 1797167962
+    },
+    {
+     "url": "brightmaps.pk3",
+     "path": "/brightmaps.pk3",
+     "size": 245157,
+     "mtime": 1797167962
+    },
+    {
+     "url": "data-freedoom2.wad",
+     "path": "/data/freedoom2.wad",
+     "size": 28787748,
+     "mtime": 0
+    }
+   ],
+   "args": [
+    "-iwad",
+    "/data/freedoom2.wad",
+    "-width",
+    "1280",
+    "-height",
+    "720",
+    "+fullscreen",
+    "0",
+    "+vid_renderer",
+    "1",
+    "+snd_backend",
+    "openal",
+    "-warp",
+    "01"
+   ]
+  }
+ }
+}

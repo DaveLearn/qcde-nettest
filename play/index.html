@@ -1,0 +1,441 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Q-Zandronum (browser)</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #ddd; font: 14px/1.4 system-ui, sans-serif; overflow: hidden; }
+  /* The game fills the window; its render resolution follows the window
+     size (see fitResolution), so there is no letterboxing. */
+  #stage { position: fixed; inset: 0; background: #000; }
+  #canvas { position: absolute; inset: 0; width: 100% !important; height: 100% !important; display: block; outline: none; }
+  #loader { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; background: #000; z-index: 3; }
+  #loader.hidden { display: none; }
+  #loader h1 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: .02em; }
+  #hostopt { display: block; margin-top: 14px; color: #aaa; font-size: 14px; }
+  #hostopt[hidden] { display: none; }
+  #profiles { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; }
+  button { font: inherit; padding: 8px 16px; background: #1d1d1f; color: #eee; border: 1px solid #555; border-radius: 6px; cursor: pointer; }
+  button:hover { background: #2a2a2e; }
+  progress { width: min(420px, 80vw); height: 8px; accent-color: #c33; }
+  #status { min-height: 1.4em; color: #aaa; }
+  #error { color: #f77; max-width: 80vw; white-space: pre-wrap; }
+  /* Shown while the game runs but the mouse isn't captured. */
+  #capture { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); padding: 10px 18px; border-radius: 8px;
+             background: #000b; border: 1px solid #fff3; color: #eee; cursor: pointer; z-index: 2; user-select: none; }
+  #capture.hidden, #toolbar.hidden { display: none; }
+  #toolbar { position: fixed; top: 12px; right: 12px; display: flex; gap: 8px; z-index: 2; }
+  #toolbar button { padding: 6px 10px; background: #000a; }
+  #log { position: fixed; left: 8px; bottom: 8px; max-width: 60vw; max-height: 30vh; overflow: auto; font: 12px/1.3 ui-monospace, monospace;
+         color: #9a9; white-space: pre-wrap; pointer-events: none; z-index: 4; }
+  #log.hidden { display: none; }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="canvas" tabindex="0" oncontextmenu="event.preventDefault()"></canvas></div>
+<div id="loader">
+  <h1>Q-Zandronum in the browser</h1>
+  <div id="profiles"></div>
+  <label id="hostopt"><input type="checkbox" id="hostgame"> Host a multiplayer game (you get a link to invite others)</label>
+  <progress id="progress" max="1" value="0" hidden></progress>
+  <div id="status"></div>
+  <div id="error"></div>
+</div>
+<div id="capture" class="hidden">Click to play &middot; Esc releases the mouse</div>
+<div id="toolbar" class="hidden"><button id="invite" hidden title="Copy a link other players can open to join">Copy invite link</button><button id="fullscreen" title="Fullscreen (F11 also works)">⛶ Fullscreen</button></div>
+<div id="log" class="hidden"></div>
+<script>
+'use strict';
+// URL options:
+//   profile=<name>  start a profile from manifest.json without the menu
+//   map=<name>      start on a map            log     show engine output
+//   stats           renderer stats every 2 s  extra=  extra engine args
+//   env=A=1,B=2     environment variables     autoshot=N  screenshot at tic N
+//   nocache / clearcache                      game-data cache control
+//   host            run a multiplayer server here and join it (sv=<server args>)
+//   join=<code>&h=<host peer id>   join a hosted game (from the invite link)
+//   via=torrent     WebRTC signalling over BitTorrent trackers (default Nostr)
+//   lan=1           no STUN: only players on the same network can connect
+const params = new URLSearchParams(location.search);
+const $ = (id) => document.getElementById(id);
+const canvas = $('canvas'), stage = $('stage');
+
+// --- Audio -------------------------------------------------------------
+// Browsers start every AudioContext suspended until the user interacts.
+// Track the contexts the engine's OpenAL creates and resume them on the
+// first click/key/touch. qzAudio.started counts started buffer sources.
+window.qzAudio = { contexts: [], started: 0 };
+(function () {
+  const Real = window.AudioContext || window.webkitAudioContext;
+  if (!Real) return;
+  function Tracked(...args) { const c = new Real(...args); qzAudio.contexts.push(c); return c; }
+  Tracked.prototype = Real.prototype;
+  window.AudioContext = window.webkitAudioContext = Tracked;
+  const start = AudioBufferSourceNode.prototype.start;
+  AudioBufferSourceNode.prototype.start = function (...args) { qzAudio.started++; return start.apply(this, args); };
+  const resume = () => { for (const c of qzAudio.contexts) if (c.state === 'suspended') c.resume(); };
+  for (const ev of ['pointerdown', 'keydown', 'touchstart']) document.addEventListener(ev, resume, { capture: true });
+})();
+
+// --- Logging -----------------------------------------------------------
+// window.qzLog keeps the last engine output lines (for debugging and
+// tests). The on-screen overlay (?log) shows the tail, redrawn at most
+// every 100 ms so heavy output (e.g. +developer 1) can't stall the page.
+const logEl = $('log');
+const LOG_KEEP = 5000, LOG_SHOW = 300;
+window.qzLog = [];
+let logDirty = false;
+if (params.has('log')) logEl.classList.remove('hidden');
+function log(text) {
+  console.log(text);
+  qzLog.push(text);
+  if (qzLog.length > LOG_KEEP) qzLog.splice(0, qzLog.length - LOG_KEEP);
+  if (params.has('log') && !logDirty) {
+    logDirty = true;
+    setTimeout(() => {
+      logDirty = false;
+      logEl.textContent = qzLog.slice(-LOG_SHOW).join('\n');
+      logEl.scrollTop = logEl.scrollHeight;
+    }, 100);
+  }
+}
+
+// --- Render resolution -------------------------------------------------
+// Render at the window's size in device pixels so nothing is letterboxed
+// or blurry, capped so huge/HiDPI screens don't render millions of pixels
+// more than needed.
+const MAX_PIXELS = 2560 * 1440;
+function fitResolution() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  let w = stage.clientWidth * dpr, h = stage.clientHeight * dpr;
+  const scale = Math.min(1, Math.sqrt(MAX_PIXELS / (w * h)));
+  w = Math.max(320, Math.round(w * scale / 2) * 2);
+  h = Math.max(200, Math.round(h * scale / 2) * 2);
+  return [w, h];
+}
+
+// --- Downloads and the game-data cache ---------------------------------
+async function fetchWithProgress(url, onBytes) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
+  const reader = res.body.getReader();
+  const chunks = [];
+  let received = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    received += value.length;
+    onBytes(value.length);
+  }
+  const data = new Uint8Array(received);
+  let offset = 0;
+  for (const c of chunks) { data.set(c, offset); offset += c.length; }
+  return data;
+}
+
+// Game data is cached in the Origin Private File System (OPFS), keyed by
+// <url>.<size>.<mtime>, so only new or changed files are downloaded.
+async function openDataStore(clear) {
+  if (!navigator.storage || !navigator.storage.getDirectory) return null;
+  try {
+    const root = await navigator.storage.getDirectory();
+    if (clear) await root.removeEntry('qz-gamedata', { recursive: true }).catch(() => {});
+    const dir = await root.getDirectoryHandle('qz-gamedata', { create: true });
+    if (navigator.storage.persist) navigator.storage.persist().catch(() => {});
+    return {
+      async file(key) {
+        try { return await (await dir.getFileHandle(key)).getFile(); }
+        catch (e) { return null; }
+      },
+      async read(key) {
+        try { return new Uint8Array(await (await (await dir.getFileHandle(key)).getFile()).arrayBuffer()); }
+        catch (e) { return null; }
+      },
+      async write(key, url, data) {
+        try {
+          const w = await (await dir.getFileHandle(key, { create: true })).createWritable();
+          await w.write(data);
+          await w.close();
+          for await (const entry of dir.keys()) {
+            if (entry !== key && entry.startsWith(url + '.')) await dir.removeEntry(entry);
+          }
+        } catch (e) { console.warn('Could not cache ' + url + ':', e); }
+      },
+    };
+  } catch (e) {
+    console.warn('OPFS unavailable, not caching game data:', e);
+    return null;
+  }
+}
+
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = src; s.onload = resolve; s.onerror = () => reject(new Error('Could not load ' + src));
+    document.head.appendChild(s);
+  });
+}
+
+// --- Mouse capture and fullscreen --------------------------------------
+// The engine only listens to the mouse while it is captured (pointer lock).
+// Clicking the game captures it; Esc releases it (a browser rule).
+function captureMouse() {
+  if (document.pointerLockElement === canvas) return;
+  canvas.focus();
+  const fallback = () => {
+    const q = canvas.requestPointerLock();
+    if (q && q.catch) q.catch((e) => console.warn('Pointer lock refused:', e.message));
+  };
+  // Not every browser supports raw (unadjusted) movement; fall back.
+  try {
+    const p = canvas.requestPointerLock({ unadjustedMovement: true });
+    if (p && p.catch) p.catch(fallback);
+  } catch (e) { fallback(); }
+}
+function updateCaptureUI() {
+  const locked = document.pointerLockElement === canvas;
+  $('capture').classList.toggle('hidden', locked || !window.qz);
+  $('toolbar').classList.toggle('hidden', locked || !window.qz);
+}
+document.addEventListener('pointerlockchange', updateCaptureUI);
+canvas.addEventListener('mousedown', captureMouse);
+$('capture').addEventListener('click', captureMouse);
+$('fullscreen').addEventListener('click', async () => {
+  try { await stage.requestFullscreen({ navigationUI: 'hide' }); } catch (e) { console.warn(e); }
+  // In fullscreen, Chromium browsers can hand Esc to the game (Keyboard
+  // Lock API); the browser then uses "hold Esc" to leave. Elsewhere Esc
+  // keeps releasing the mouse.
+  if (navigator.keyboard && navigator.keyboard.lock) navigator.keyboard.lock(['Escape']).catch(() => {});
+  captureMouse();
+});
+document.addEventListener('fullscreenchange', () => {
+  if (!document.fullscreenElement && navigator.keyboard && navigator.keyboard.unlock) navigator.keyboard.unlock();
+});
+
+// Keep the render resolution in step with the window (and fullscreen).
+let resizeTimer = 0, currentSize = '';
+function scheduleResize() {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    if (!window.qz) return;
+    const [w, h] = fitResolution();
+    if (`${w}x${h}` === currentSize) return;
+    currentSize = `${w}x${h}`;
+    window.qz.ccall('qz_command', null, ['string'], [`vid_setmode ${w} ${h}`]);
+  }, 200);
+}
+new ResizeObserver(scheduleResize).observe(stage);
+
+// --- Start a profile ---------------------------------------------------
+// --- Multiplayer over WebRTC --------------------------------------------
+// The host shares an invite link. Trystero passes the WebRTC connection
+// details over public Nostr relays or BitTorrent trackers, encrypted with
+// the room code. Each guest then gets a data channel to the host that
+// behaves like UDP (unordered, no retransmits) for game packets.
+const GAME_CHANNEL_ID = 1000;   // negotiated id; Trystero's own channel is auto-numbered
+
+function newRoomCode() {
+  const abc = '23456789abcdefghjkmnpqrstuvwxyz';
+  const r = crypto.getRandomValues(new Uint8Array(12));
+  return [0, 4, 8].map((i) => Array.from(r.slice(i, i + 4), (b) => abc[b % abc.length]).join('')).join('-');
+}
+
+async function joinNetRoom(code) {
+  const trystero = await import('./vendor/trystero-0.27.0.mjs');
+  const via = params.get('via') === 'torrent' ? 'torrent' : 'nostr';
+  const config = { appId: 'qcde-web', password: code };
+  if (params.get('lan') === '1') config.rtcConfig = { iceServers: [] };
+  const room = trystero[via].joinRoom(config, code);
+  room.onError((e) => log(`[net] ${e.code || ''} ${e.message || e}`));
+  window.qzRoom = room;
+  return room;
+}
+
+function openGameChannel(room, peerId) {
+  const pc = room.getPeers()[peerId] && room.getPeers()[peerId].connection;
+  if (!pc) return null;
+  return pc.createDataChannel('game', { negotiated: true, id: GAME_CHANNEL_ID, ordered: false, maxRetransmits: 0 });
+}
+
+// Host: open a room, hand each player who arrives to the router, and offer
+// the invite link.
+async function hostNetRoom(router, profileName) {
+  const code = newRoomCode();
+  const room = await joinNetRoom(code);
+  const self = await room.getSelf();
+  const link = new URL(location.pathname, location.href);
+  link.searchParams.set('profile', profileName);
+  link.searchParams.set('join', code);
+  link.searchParams.set('h', self.peerId);
+  for (const k of ['via', 'lan']) if (params.get(k)) link.searchParams.set(k, params.get(k));
+  window.qzInviteLink = link.toString();
+  log('[net] invite link: ' + qzInviteLink);
+  const btn = $('invite');
+  btn.hidden = false;
+  btn.onclick = async () => {
+    try { await navigator.clipboard.writeText(qzInviteLink); btn.textContent = 'Copied'; }
+    catch (e) { prompt('Invite link:', qzInviteLink); }
+    setTimeout(() => (btn.textContent = 'Copy invite link'), 1500);
+  };
+  const addrs = new Map();
+  room.onPeerJoin(({ peerId }) => {
+    const ch = openGameChannel(room, peerId);
+    if (!ch) { log(`[net] no direct connection to ${peerId.slice(0, 6)}`); return; }
+    ch.onopen = () => { addrs.set(peerId, router.addPeer(ch)); log(`[net] player ${peerId.slice(0, 6)} connected as ${addrs.get(peerId)}`); };
+  });
+  room.onPeerLeave(({ peerId }) => {
+    if (addrs.has(peerId)) { router.removePeer(addrs.get(peerId)); log(`[net] player ${peerId.slice(0, 6)} left`); addrs.delete(peerId); }
+  });
+}
+
+// Guest: resolves with the open game channel to the host.
+function connectToHost(code, hostId) {
+  return new Promise(async (resolve) => {
+    const room = await joinNetRoom(code);
+    room.onPeerJoin(({ peerId }) => {
+      if (peerId !== hostId) return;   // other guests: not needed
+      const ch = openGameChannel(room, peerId);
+      if (!ch) { log('[net] could not connect directly to the host'); return; }
+      ch.onopen = () => { log('[net] connected to host'); resolve(ch); };
+    });
+    room.onPeerLeave(({ peerId }) => { if (peerId === hostId) log('[net] host left'); });
+  });
+}
+
+// Starts the server Worker for a hosted game and routes packets between it,
+// this page's client and (later) remote players. URL options: map=<lump>,
+// sv=<server args, space separated>.
+function startServer(Module, manifest, profile, files) {
+  const v = manifest.build ? `?v=${manifest.build}` : '';
+  const worker = new Worker('qz-server-worker.js' + v);
+  window.qzServer = worker;
+  window.qzRouter = new QZHostRouter(worker, Module);
+  worker.addEventListener('message', (e) => {
+    if (e.data.type === 'log') log('[server] ' + e.data.text);
+    else if (e.data.type === 'error') log('[server] ERROR: ' + e.data.text);
+  });
+  const map = params.get('map') || (profile.args.includes('/data/QCDEv3.1_beta_3.pk3') ? 'QCDE01' : 'MAP01');
+  const extra = (params.get('sv') || '').split(' ').filter(Boolean);
+  worker.postMessage({ type: 'start', build: manifest.build, files, args: qzServerArgs(profile.args, map, extra) });
+}
+
+async function start(profileName, manifest) {
+  const profile = manifest.profiles[profileName];
+  $('profiles').hidden = true;
+  $('hostopt').hidden = true;
+  const progressEl = $('progress'), statusEl = $('status');
+  progressEl.hidden = false;
+
+  // The build id busts caches whenever the engine is rebuilt.
+  const v = manifest.build ? `?v=${manifest.build}` : '';
+  statusEl.textContent = 'Loading engine…';
+  // Multiplayer: ?host runs a server in a Web Worker and joins it.
+  const hosting = params.has('host');
+  const joining = params.has('join') && params.has('h');
+  const hostLink = joining ? connectToHost(params.get('join'), params.get('h')) : null;
+  if (hosting || joining) await loadScript('qznet.js' + v);
+  await loadScript('q-zandronum.js' + v);
+  const Module = await createQZandronum({
+    canvas,
+    print: log,
+    printErr: log,
+    locateFile: (p) => p + v,
+    preRun: [(M) => {
+      if (params.has('stats')) M.ENV.GLES_STATS = '1';
+      for (const kv of (params.get('env') || '').split(',').filter(Boolean)) {
+        const i = kv.indexOf('='); M.ENV[i < 0 ? kv : kv.slice(0, i)] = i < 0 ? '1' : kv.slice(i + 1);
+      }
+    }],
+  });
+
+  const totalBytes = profile.files.reduce((n, f) => n + (f.size || 0), 0);
+  let loaded = 0;
+  const store = params.has('nocache') ? null : await openDataStore(params.has('clearcache'));
+  const serverFiles = [];   // for the host's server Worker
+  for (const f of profile.files) {
+    const name = f.path.split('/').pop();
+    const key = `${f.url}.${f.size}.${f.mtime || 0}`;
+    let data = store ? await store.read(key) : null;
+    if (data) {
+      statusEl.textContent = `Loading ${name} from cache…`;
+      loaded += data.length;
+    } else {
+      statusEl.textContent = `Downloading ${name}…`;
+      data = await fetchWithProgress(f.url, (n) => { loaded += n; progressEl.value = totalBytes ? loaded / totalBytes : 0; });
+      if (store) await store.write(key, f.url, data);
+    }
+    progressEl.value = totalBytes ? loaded / totalBytes : 0;
+    // The server Worker reads the cached file directly (no copy) when it can.
+    if (hosting) serverFiles.push({ path: f.path, blob: (store && await store.file(key)) || new Blob([data]) });
+    Module.FS.mkdirTree(f.path.substring(0, f.path.lastIndexOf('/')));
+    Module.FS.writeFile(f.path, data, { canOwn: true });	// MEMFS keeps the buffer, no copy
+  }
+
+  // Engine arguments: the profile's, with the resolution fitted to the window.
+  const [w, h] = fitResolution();
+  currentSize = `${w}x${h}`;
+  const args = [];
+  for (let i = 0; i < profile.args.length; i++) {
+    if (profile.args[i] === '-width' || profile.args[i] === '-height') { i++; continue; }
+    args.push(profile.args[i]);
+  }
+  args.push('-width', String(w), '-height', String(h));
+  if (params.get('map')) args.push('+map', params.get('map'));
+  if (params.get('extra')) args.push(...params.get('extra').split(' ').filter(Boolean));
+  if (hosting) {
+    args.splice(0, args.length, ...qzJoinArgs(args));
+    startServer(Module, manifest, profile, serverFiles);
+    hostNetRoom(qzRouter, profileName).catch((e) => log('[net] ' + e));
+  } else if (joining) {
+    args.splice(0, args.length, ...qzJoinArgs(args));
+    $('loader').classList.remove('hidden');
+    statusEl.textContent = 'Connecting to the host…';
+    window.qzLink = new QZGuestLink(Module, await hostLink);
+  }
+  const autoshot = params.get('autoshot');
+  if (autoshot) {
+    args.push('-autoshot', autoshot, '/autoshot.png');
+    const timer = setInterval(() => {
+      try {
+        const png = Module.FS.readFile('/autoshot.png');
+        clearInterval(timer);
+        const img = document.createElement('img');
+        img.src = URL.createObjectURL(new Blob([png], { type: 'image/png' }));
+        img.id = 'autoshot';
+        img.style.cssText = 'position:fixed;inset:0;margin:auto;max-width:100vw;max-height:100vh;z-index:10';
+        document.body.appendChild(img);
+      } catch (e) { /* not written yet */ }
+    }, 500);
+  }
+
+  window.qz = Module;
+  $('loader').classList.add('hidden');
+  updateCaptureUI();
+  canvas.focus();
+  log('args: ' + args.join(' '));
+  Module.callMain(args);
+}
+
+(async () => {
+  try {
+    const manifest = await (await fetch('manifest.json', { cache: 'no-cache' })).json();
+    const box = $('profiles');
+    for (const [name, p] of Object.entries(manifest.profiles)) {
+      const mb = Math.round(p.files.reduce((n, f) => n + (f.size || 0), 0) / 1048576);
+      const b = document.createElement('button');
+      b.textContent = `${p.label} (${mb} MB)`;
+      b.onclick = () => (($('hostgame').checked && params.set('host', '')), start(name, manifest)).catch((e) => { $('error').textContent = 'Error: ' + e.message; console.error(e); });
+      box.appendChild(b);
+    }
+    const auto = params.get('profile');
+    if (auto && manifest.profiles[auto]) start(auto, manifest).catch((e) => { $('error').textContent = 'Error: ' + e.message; console.error(e); });
+  } catch (e) {
+    $('error').textContent = 'Could not load manifest.json: ' + e.message;
+  }
+})();
+</script>
+</body>
+</html>
