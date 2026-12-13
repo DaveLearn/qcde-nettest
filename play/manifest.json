@@ -1,5 +1,5 @@
 {
- "build": "885e15107356",
+ "build": "0f46fd550576",
  "profiles": {
   "freedoom": {
    "label": "Freedoom",
@@ -8,19 +8,19 @@
      "url": "q-zandronum.pk3",
      "path": "/q-zandronum.pk3",
      "size": 852158,
-     "mtime": 1797198946
+     "mtime": 1797201391
     },
     {
      "url": "skulltag_actors.pk3",
      "path": "/skulltag_actors.pk3",
      "size": 57326,
-     "mtime": 1797198946
+     "mtime": 1797201391
     },
     {
      "url": "brightmaps.pk3",
      "path": "/brightmaps.pk3",
      "size": 245157,
-     "mtime": 1797198946
+     "mtime": 1797201391
     },
     {
      "url": "data-freedoom2.wad",
@@ -91,19 +91,19 @@
      "url": "q-zandronum.pk3",
      "path": "/q-zandronum.pk3",
      "size": 852158,
-     "mtime": 1797198946
+     "mtime": 1797201391
     },
     {
      "url": "skulltag_actors.pk3",
      "path": "/skulltag_actors.pk3",
      "size": 57326,
-     "mtime": 1797198946
+     "mtime": 1797201391
     },
     {
      "url": "brightmaps.pk3",
      "path": "/brightmaps.pk3",
      "size": 245157,
-     "mtime": 1797198946
+     "mtime": 1797201391
     },
     {
      "url": "data-freedoom2.wad",
